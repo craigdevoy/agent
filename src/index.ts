@@ -30,3 +30,7 @@ export {
 } from './models/workers-ai.ts';
 export { checkLifeSafety, type SafetyCheckResult, type SafetyHazardType } from './safety.ts';
 export { SEED_PROVIDERS, seedProviders } from './seed-data.ts';
+export {
+  createJevClassifier,
+  type JevClassifierConfig,
+} from './models/jev-classifier.ts';

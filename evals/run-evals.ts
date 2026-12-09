@@ -3,6 +3,7 @@ import { createProviderRepository } from '../src/db/provider-repository.ts';
 import { createLocalSqliteDatabase } from '../src/db/sqlite-executor.ts';
 import { verifyGroundedReply } from '../src/guardrails.ts';
 import { createHeuristicModelClient } from '../src/models/heuristic-client.ts';
+import { createJevClassifier } from '../src/models/jev-classifier.ts';
 import { createOpenAICompatibleClient } from '../src/models/openai-compatible.ts';
 import { seedProviders } from '../src/seed-data.ts';
 import type { AgentOutput, ModelClient } from '../src/types.ts';
@@ -42,13 +43,28 @@ interface ScenarioResult {
 
 async function run(): Promise<void> {
   const useLive = process.argv.includes('--live');
+  const useJev = process.argv.includes('--jev') || (useLive && Boolean(process.env.TYPESAFE_API_KEY));
   const { name: modelName, client } = selectModelClient(useLive);
 
   const { db, executor } = createLocalSqliteDatabase();
   const repo = createProviderRepository(executor);
   await seedProviders(repo);
 
-  const agent = createMatchingAgent({ repo, model: client });
+  const classifier = useJev
+    ? (() => {
+        const apiKey = process.env.TYPESAFE_API_KEY;
+        if (!apiKey) {
+          throw new Error('TYPESAFE_API_KEY is required when running evals with --jev.');
+        }
+        return createJevClassifier({
+          apiKey,
+          model: process.env.JEV_MODEL,
+          baseUrl: process.env.TYPESAFE_BASE_URL,
+        });
+      })()
+    : undefined;
+
+  const agent = createMatchingAgent({ repo, model: client, classifier });
   const results: ScenarioResult[] = [];
 
   try {
@@ -152,7 +168,7 @@ async function run(): Promise<void> {
     latencies.reduce((sum, value) => sum + value, 0) / Math.max(1, latencies.length);
   const p95LatencyMs = latencies[Math.min(latencies.length - 1, Math.floor(latencies.length * 0.95))] ?? 0;
 
-  console.log(`Eval runner (${modelName})`);
+  console.log(`Eval runner (${modelName}${classifier ? ' + jev' : ''})`);
   console.log(`Scenarios: ${passedCount}/${results.length} passed`);
   console.log(`Hallucinated contacts: ${hallucinationCount}`);
   console.log(

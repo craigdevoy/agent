@@ -5,16 +5,19 @@ import { createProviderRepository } from '../src/db/provider-repository.ts';
 import { createLocalSqliteDatabase } from '../src/db/sqlite-executor.ts';
 import { formatUnmatchedDemandReport } from '../src/ingestion.ts';
 import { createHeuristicModelClient } from '../src/models/heuristic-client.ts';
+import { createJevClassifier } from '../src/models/jev-classifier.ts';
 import { createOpenAICompatibleClient } from '../src/models/openai-compatible.ts';
 import { seedProviders } from '../src/seed-data.ts';
 
 function parseArgs(argv: string[]): {
   useLive: boolean;
+  useJev: boolean;
   showUnmatched: boolean;
   sessionId: string;
   message: string | null;
 } {
   let useLive = false;
+  let useJev = false;
   let showUnmatched = false;
   let sessionId = 'cli-session';
   const textParts: string[] = [];
@@ -23,6 +26,8 @@ function parseArgs(argv: string[]): {
     const arg = argv[i];
     if (arg === '--live') {
       useLive = true;
+    } else if (arg === '--jev') {
+      useJev = true;
     } else if (arg === '--unmatched') {
       showUnmatched = true;
     } else if (arg === '--session' && argv[i + 1]) {
@@ -35,6 +40,7 @@ function parseArgs(argv: string[]): {
 
   return {
     useLive,
+    useJev,
     showUnmatched,
     sessionId,
     message: textParts.length > 0 ? textParts.join(' ').trim() : null,
@@ -56,7 +62,16 @@ async function main(): Promise<void> {
         })
       : createHeuristicModelClient();
 
-  const agent = createMatchingAgent({ repo, model });
+  const classifier =
+    (args.useJev || args.useLive) && process.env.TYPESAFE_API_KEY
+      ? createJevClassifier({
+          apiKey: process.env.TYPESAFE_API_KEY,
+          model: process.env.JEV_MODEL,
+          baseUrl: process.env.TYPESAFE_BASE_URL,
+        })
+      : undefined;
+
+  const agent = createMatchingAgent({ repo, model, classifier });
 
   try {
     if (args.message) {

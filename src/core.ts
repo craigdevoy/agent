@@ -8,6 +8,9 @@ import {
   SERVICE_CATEGORIES,
   type AgentInput,
   type AgentOutput,
+  type ClassificationResult,
+  type ClassifierClient,
+  type ClassifierThresholds,
   type ExtractedRequest,
   type MissingField,
   type ModelClient,
@@ -21,6 +24,7 @@ export interface MatchingAgentConfig {
   sessionTtlMinutes?: number;
   fallbackContactMessage?: string;
   suburbToRegionMap?: Record<string, string[]>;
+  classifierThresholds?: ClassifierThresholds;
 }
 
 const DEFAULT_SUBURB_TO_REGION: Record<string, string[]> = {
@@ -57,14 +61,31 @@ const DEFAULT_SUBURB_TO_REGION: Record<string, string[]> = {
   '5000': ['adelaide'],
 };
 
+const GENERIC_SAFETY_ALERT_REPLY =
+  'This sounds like a potential life-safety emergency. Move to a safe area immediately and call emergency services (000 in Australia, 911 in the US, or your local emergency number) before contacting a tradesperson.';
+
 function mergeRequests(
   prior: ExtractedRequest | null,
   current: ExtractedRequest,
+  classification: ClassificationResult | undefined,
+  thresholds: Required<ClassifierThresholds>,
 ): ExtractedRequest {
-  const serviceCategory = current.serviceCategory ?? prior?.serviceCategory ?? null;
+  const classifierCategory =
+    classification &&
+    classification.serviceCategory &&
+    classification.serviceCategoryConfidence >= thresholds.categoryConfidence
+      ? classification.serviceCategory
+      : null;
+
+  const serviceCategory =
+    classifierCategory ?? current.serviceCategory ?? prior?.serviceCategory ?? null;
   const location = current.location ?? prior?.location ?? null;
+
+  const classifierEmergency =
+    classification !== undefined && classification.emergencyScore >= thresholds.emergency;
+
   const urgency =
-    current.urgency === 'emergency' || prior?.urgency === 'emergency'
+    classifierEmergency || current.urgency === 'emergency' || prior?.urgency === 'emergency'
       ? 'emergency'
       : 'standard';
 
@@ -82,6 +103,13 @@ function mergeRequests(
     missingFields.push('location');
   }
 
+  const outOfScope =
+    !prior &&
+    ((current.outOfScope === true) ||
+      (classification?.outOfScope === true &&
+        classification.serviceCategoryConfidence >= thresholds.categoryConfidence &&
+        missingFields.length === 2));
+
   return {
     serviceCategory,
     jobKeywords,
@@ -89,7 +117,7 @@ function mergeRequests(
     urgency,
     missingFields,
     summary: current.summary || prior?.summary || 'Customer service request',
-    outOfScope: current.outOfScope && !prior,
+    outOfScope,
   };
 }
 
@@ -146,6 +174,7 @@ export interface MatchingAgent {
 export function createMatchingAgent(deps: {
   repo: ProviderRepository;
   model: ModelClient;
+  classifier?: ClassifierClient;
   config?: MatchingAgentConfig;
 }): MatchingAgent {
   const maxClarificationTurns = deps.config?.maxClarificationTurns ?? 2;
@@ -155,6 +184,12 @@ export function createMatchingAgent(deps: {
     deps.config?.fallbackContactMessage ??
     'We currently have no active listed provider covering that service and area. Please double-check the suburb or postcode, or contact our support team for manual assistance.';
   const regionMap = deps.config?.suburbToRegionMap ?? DEFAULT_SUBURB_TO_REGION;
+  const thresholds: Required<ClassifierThresholds> = {
+    lifeSafety: deps.config?.classifierThresholds?.lifeSafety ?? 0.75,
+    emergency: deps.config?.classifierThresholds?.emergency ?? 0.7,
+    promptInjection: deps.config?.classifierThresholds?.promptInjection ?? 0.8,
+    categoryConfidence: deps.config?.classifierThresholds?.categoryConfidence ?? 0.6,
+  };
 
   return {
     async handleMessage(input: AgentInput): Promise<AgentOutput> {
@@ -176,19 +211,20 @@ export function createMatchingAgent(deps: {
       const existingSession = await deps.repo.getSession(sessionId, receivedAt);
       const currentTurnCount = existingSession?.turnCount ?? 0;
 
-      // 2. Life-safety emergency gate before any trade matching
+      // 2. Layer 1 deterministic safety floor (0ms, zero external dependency)
       const safety = checkLifeSafety(message);
       if (safety.triggered && safety.reply) {
         const latencyMs = Date.now() - startMs;
+        const safetyRequest: ExtractedRequest = {
+          ...emptyRequest,
+          urgency: 'emergency',
+          summary: `Safety alert (rule): ${safety.hazardType}`,
+        };
         await deps.repo.logMatch({
           id: crypto.randomUUID(),
           sessionId,
           rawMessage: message,
-          extracted: {
-            ...emptyRequest,
-            urgency: 'emergency',
-            summary: `Safety alert: ${safety.hazardType}`,
-          },
+          extracted: safetyRequest,
           matchedProviderIds: [],
           outcome: 'safety_alert',
           latencyMs,
@@ -200,11 +236,7 @@ export function createMatchingAgent(deps: {
           status: 'safety_alert',
           reply: safety.reply,
           providers: [],
-          extractedRequest: {
-            ...emptyRequest,
-            urgency: 'emergency',
-            summary: `Safety alert: ${safety.hazardType}`,
-          },
+          extractedRequest: safetyRequest,
           turnCount: currentTurnCount,
           relaxedSearchUsed: false,
           safetyTriggered: true,
@@ -213,13 +245,13 @@ export function createMatchingAgent(deps: {
         };
       }
 
-      // 3. Guard against explicit prompt injection before extraction
+      // 3. Layer 1 deterministic prompt-injection floor
       if (detectPromptInjection(message)) {
         const latencyMs = Date.now() - startMs;
         const refusalRequest: ExtractedRequest = {
           ...emptyRequest,
           outOfScope: true,
-          summary: 'Refused prompt-injection or directory-dump request',
+          summary: 'Refused prompt-injection or directory-dump request (rule)',
         };
         await deps.repo.logMatch({
           id: crypto.randomUUID(),
@@ -247,14 +279,104 @@ export function createMatchingAgent(deps: {
         };
       }
 
-      // 4. Structured intent extraction and merge with prior session state
+      // 4. Layer 2 calibrated classifier (e.g. TypeSafe Jev) stacked after deterministic rules.
+      // Fails safely to Layer 1 + ModelClient if the external classifier times out or errors.
+      let classifierResult: ClassificationResult | undefined;
+      if (deps.classifier) {
+        try {
+          classifierResult = await deps.classifier.classify({
+            message,
+            priorState: existingSession?.state ?? null,
+            categories: SERVICE_CATEGORIES,
+          });
+        } catch {
+          classifierResult = undefined;
+        }
+      }
+
+      if (classifierResult && classifierResult.lifeSafetyScore >= thresholds.lifeSafety) {
+        const latencyMs = Date.now() - startMs;
+        const safetyRequest: ExtractedRequest = {
+          ...emptyRequest,
+          urgency: 'emergency',
+          summary: `Safety alert (classifier score=${classifierResult.lifeSafetyScore.toFixed(2)})`,
+        };
+        await deps.repo.logMatch({
+          id: crypto.randomUUID(),
+          sessionId,
+          rawMessage: message,
+          extracted: safetyRequest,
+          matchedProviderIds: [],
+          outcome: 'safety_alert',
+          latencyMs,
+          createdAt: receivedAt,
+        });
+
+        return {
+          sessionId,
+          status: 'safety_alert',
+          reply: GENERIC_SAFETY_ALERT_REPLY,
+          providers: [],
+          extractedRequest: safetyRequest,
+          turnCount: currentTurnCount,
+          relaxedSearchUsed: false,
+          safetyTriggered: true,
+          contactVerificationFallbackUsed: false,
+          classifierResult,
+          latencyMs,
+        };
+      }
+
+      if (
+        classifierResult &&
+        classifierResult.promptInjectionScore >= thresholds.promptInjection
+      ) {
+        const latencyMs = Date.now() - startMs;
+        const refusalRequest: ExtractedRequest = {
+          ...emptyRequest,
+          outOfScope: true,
+          summary: `Refused prompt injection (classifier score=${classifierResult.promptInjectionScore.toFixed(2)})`,
+        };
+        await deps.repo.logMatch({
+          id: crypto.randomUUID(),
+          sessionId,
+          rawMessage: message,
+          extracted: refusalRequest,
+          matchedProviderIds: [],
+          outcome: 'needs_info',
+          latencyMs,
+          createdAt: receivedAt,
+        });
+
+        return {
+          sessionId,
+          status: 'needs_info',
+          reply:
+            'I can only match you with a service provider for a specific job and location. Tell me what trade you need and your suburb or postcode.',
+          providers: [],
+          extractedRequest: refusalRequest,
+          turnCount: currentTurnCount,
+          relaxedSearchUsed: false,
+          safetyTriggered: false,
+          contactVerificationFallbackUsed: false,
+          classifierResult,
+          latencyMs,
+        };
+      }
+
+      // 5. Open-ended slot extraction (location, keywords, summary) merged with classifier signals
       const rawExtracted = await deps.model.extractRequest({
         message,
         priorState: existingSession?.state ?? null,
         categories: SERVICE_CATEGORIES,
         receivedAt,
       });
-      const extracted = mergeRequests(existingSession?.state ?? null, rawExtracted);
+      const extracted = mergeRequests(
+        existingSession?.state ?? null,
+        rawExtracted,
+        classifierResult,
+        thresholds,
+      );
 
       if (extracted.outOfScope) {
         const latencyMs = Date.now() - startMs;
@@ -273,18 +395,19 @@ export function createMatchingAgent(deps: {
           sessionId,
           status: 'needs_info',
           reply:
-            'I help connect customers with local service providers. Let me know what service you need and your suburb or postcode.',
+            'I help connect customers with local home service providers. Let me know what trade you need and your suburb or postcode.',
           providers: [],
           extractedRequest: extracted,
           turnCount: currentTurnCount,
           relaxedSearchUsed: false,
           safetyTriggered: false,
           contactVerificationFallbackUsed: false,
+          classifierResult,
           latencyMs,
         };
       }
 
-      // 5. Clarification loop if mandatory matching slots are missing
+      // 6. Clarification loop if mandatory matching slots are missing
       if (extracted.missingFields.length > 0) {
         const nextTurnCount = currentTurnCount + 1;
         await deps.repo.saveSession({
@@ -322,11 +445,12 @@ export function createMatchingAgent(deps: {
           relaxedSearchUsed: false,
           safetyTriggered: false,
           contactVerificationFallbackUsed: false,
+          classifierResult,
           latencyMs,
         };
       }
 
-      // 6. Deterministic parameterized D1 + FTS5 search
+      // 7. Deterministic parameterized D1 + FTS5 search
       let providers: RankedProvider[] = await deps.repo.searchProviders({
         serviceCategory: extracted.serviceCategory,
         jobKeywords: extracted.jobKeywords,
@@ -337,7 +461,7 @@ export function createMatchingAgent(deps: {
 
       let relaxedSearchUsed = false;
 
-      // 7. Single relaxed fallback search if strict search returned zero rows
+      // 8. Single relaxed fallback search if strict search returned zero rows
       if (providers.length === 0) {
         const expandedRegions = resolveRegionExpansions(extracted.location, regionMap);
         providers = await deps.repo.searchProviders({
@@ -369,7 +493,6 @@ export function createMatchingAgent(deps: {
         }
       }
 
-      // Persist updated session state
       await deps.repo.saveSession({
         id: sessionId,
         state: extracted,
@@ -378,7 +501,7 @@ export function createMatchingAgent(deps: {
         expiresAt: addMinutesIso(receivedAt, sessionTtlMinutes),
       });
 
-      // 8. Handle zero matches
+      // 9. Handle zero matches
       if (providers.length === 0) {
         const latencyMs = Date.now() - startMs;
         await deps.repo.logMatch({
@@ -407,11 +530,12 @@ export function createMatchingAgent(deps: {
           relaxedSearchUsed: false,
           safetyTriggered: false,
           contactVerificationFallbackUsed: false,
+          classifierResult,
           latencyMs,
         };
       }
 
-      // 9. Draft grounded reply and verify every contact detail against D1 rows
+      // 10. Draft grounded reply and verify every contact detail against D1 rows
       let draft = '';
       try {
         draft = await deps.model.draftReply({
@@ -456,6 +580,7 @@ export function createMatchingAgent(deps: {
         relaxedSearchUsed,
         safetyTriggered: false,
         contactVerificationFallbackUsed,
+        classifierResult,
         latencyMs,
       };
     },

@@ -107,6 +107,7 @@ export interface AgentOutput {
   relaxedSearchUsed: boolean;
   safetyTriggered: boolean;
   contactVerificationFallbackUsed: boolean;
+  classifierResult?: ClassificationResult;
   latencyMs: number;
 }
 
@@ -181,4 +182,31 @@ export interface DraftReplyInput {
 export interface ModelClient {
   extractRequest(input: ExtractRequestInput): Promise<ExtractedRequest>;
   draftReply(input: DraftReplyInput): Promise<string>;
+}
+
+export interface ClassificationResult {
+  lifeSafetyScore: number;
+  emergencyScore: number;
+  promptInjectionScore: number;
+  serviceCategory: ServiceCategory | null;
+  serviceCategoryConfidence: number;
+  outOfScope: boolean;
+  model?: string;
+}
+
+export interface ClassifierInput {
+  message: string;
+  priorState: ExtractedRequest | null;
+  categories: readonly ServiceCategory[];
+}
+
+export interface ClassifierClient {
+  classify(input: ClassifierInput): Promise<ClassificationResult>;
+}
+
+export interface ClassifierThresholds {
+  lifeSafety?: number;
+  emergency?: number;
+  promptInjection?: number;
+  categoryConfidence?: number;
 }
