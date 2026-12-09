@@ -1,0 +1,18 @@
+{
+  "name": "agent",
+  "compatibility_date": "2026-12-09",
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "agent-providers",
+      "database_id": "local-placeholder-replace-with-wrangler-d1-create",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "traces": {
+      "enabled": true
+    }
+  }
+}
